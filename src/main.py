@@ -139,6 +139,27 @@ def parse_args() -> argparse.Namespace:
         default=True,
         help="whether to offload activations to CPU.",
     )
+    parser.add_argument(
+        "--use_fused_layers",
+        type=str2bool,
+        default=True,
+        help="whether to quantize the projections reading the same input jointly (q/k/v, gate/up: one shared "
+             "transform), the vllm layout; off -> one linear at a time.",
+    )
+    parser.add_argument(
+        "--min_expert_samples",
+        type=int,
+        default=64,
+        help="MoE cold-expert threshold: a routed expert with fewer calibration hits falls back to the shared / "
+             "identity Hessian.",
+    )
+    parser.add_argument(
+        "--shared_moe_t1",
+        type=str2bool,
+        default=True,
+        help="MoE: share one w13 transform across all the experts of a layer (and, for nvfp4, one activation "
+             "global scale); off -> each expert computes its own.",
+    )
     # Data params
     parser.add_argument(
         "--dataset_name_or_path",
@@ -307,6 +328,9 @@ def main() -> None:
             device=device,
             cpu_offload_modules=args.cpu_offload_modules,
             cpu_offload_activations=args.cpu_offload_activations,
+            use_fused_layers=args.use_fused_layers,
+            min_expert_samples=args.min_expert_samples,
+            shared_moe_t1=args.shared_moe_t1,
         )
         # Save via transformers interfaces. The config carries only quant_method:"wush"; the quantized
         # tensors (and hence group size / scale dtype / transform) are recovered on load from the checkpoint.

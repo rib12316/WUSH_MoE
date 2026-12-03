@@ -54,8 +54,9 @@ class QuantLinear(torch.nn.Module):
 
     The constructor is a SUPERSET of torch.nn.Linear's (in_features, out_features, bias, device, dtype), so
     QuantLinear drops in at construction; the quantized weight arrives via the keyword-only tensors; otherwise
-    (in_features, out_features, group_size) build shape-compatible placeholder buffers. `bias` is accepted only
-    for nn.Linear-constructor compatibility (the quantized forward never applies a bias; self.bias is None).
+    (in_features, out_features, group_size) build shape-compatible placeholder buffers. `bias` is the
+    nn.Linear-constructor argument: a tensor / True registers a `bias` buffer that the forward adds; the default
+    (False / None) keeps self.bias is None, as in every bias-free checkpoint.
 
     Scales are per-operand: `weight_global_scale` describes the stored WEIGHT; `activation_global_scale` /
     `activation_scale_scale` describe how the ACTIVATION is quantized at forward (gs None => inherit the weight's;
@@ -70,7 +71,7 @@ class QuantLinear(torch.nn.Module):
       scale_quant : (out, in // G)  native fp8 (e8m0 => mxfp4, e4m3 => nvfp4) -- per-group scale; its dtype IS
                                              the scale's fp8 format (read directly, no separate metadata).
       transform   : (in // G, G, G) per-block OR (G, G) shared/repeated (C=1) OR None -- input-dim transform.
-      bias        : always None.
+      bias        : (out,) model-dtype buffer added to the output, or None.
       weight_global_scale / activation_global_scale / activation_scale_scale : 0-dim float32 scalar buffers --
                                              global scales + activation scale-scale; serialize with the state_dict,
                                              move with .to(device), and stay put under .to(dtype) (calibration
@@ -82,7 +83,8 @@ class QuantLinear(torch.nn.Module):
             self,
             in_features: int = 0,
             out_features: int = 0,
-            bias: bool = True,  # bias is accepted for nn.Linear compat but never materialized
+            bias: bool | torch.Tensor | None = None,  # nn.Linear-compat: True -> zero buffer, a tensor -> that bias, False / None -> no bias
+            # (the default, so an empty skeleton / an old checkpoint stays bias-free)
             device: torch.device | None = None,
             dtype: torch.dtype | None = None,
             *,
@@ -117,8 +119,14 @@ class QuantLinear(torch.nn.Module):
         # transform (a general per-block linear transform, not necessarily orthogonal): None = no transform;
         # 2D (G, G) = shared/repeated (C=1); 3D (in // G, G, G) = per-block.
         self.register_buffer('transform', transform.contiguous() if transform is not None else None)
-        # bias: accepted for torch.nn.Linear-constructor compatibility but NEVER used in the forward, so no tensor.
-        self.register_buffer('bias', None)
+        # bias: kept as a buffer (the quantized forward adds it), in the model dtype like nn.Linear's parameter;
+        # absent (None) unless asked for, which is what the existing bias-free checkpoints contain.
+        if isinstance(bias, torch.Tensor):
+            self.register_buffer('bias', bias.detach().clone().contiguous())
+        elif bias:
+            self.register_buffer('bias', torch.zeros(out_features, dtype=dtype or torch.float32, device=device))
+        else:
+            self.register_buffer('bias', None)
         # global scales / scale-scale as 0-dim buffers (serialize with the state_dict, move with .to(device)). The
         # weight gs folds into the matmul alpha (weight_gs * activation_gs); the activation gs inherits the weight's
         # when None. ss only affects quantization -- it never enters the matmul (the weight is already quantized), so
@@ -157,6 +165,12 @@ class QuantLinear(torch.nn.Module):
                 source: torch.Tensor = state_dict[key]
                 if buffer is None or buffer.shape != source.shape or buffer.dtype != source.dtype:
                     self._buffers[name] = torch.empty_like(source, device=buffer.device if buffer is not None else ref_device)
+                # a meta skeleton (low_cpu_mem_usage / the hf quantizer) cannot be filled by copy_ from a real
+                # tensor: adopt a real clone of the source instead (its shape, dtype, device). `bias` (None unless
+                # the skeleton asked for one) is created the same way when the checkpoint has it.
+                buffer: torch.Tensor | None = self._buffers[name]
+                if buffer is not None and buffer.device.type == 'meta' and source.device.type != 'meta':
+                    self._buffers[name] = source.detach().clone()
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def _apply(self, fn, recurse=True):
@@ -258,7 +272,8 @@ class QuantLinear(torch.nn.Module):
         x2d: torch.Tensor = x.reshape(-1, self.in_features)  # (..., in) -> (M, in)
         a_packed, a_scale = getattr(self, f'_quantize_{quant_backend}')(x2d)
         y: torch.Tensor = getattr(self, f'_matmul_{matmul_backend}')(a_packed, a_scale, x.dtype)  # weight operand + scales read from self
-        return y.reshape(*x.shape[:-1], self.out_features)  # (M, out) -> (..., out); bias is intentionally NOT applied
+        y = y.reshape(*x.shape[:-1], self.out_features)  # (..., out)
+        return y if self.bias is None else y + self.bias  # the bias follows x's dtype/device through the generic _apply (not in the immune set)
 
     def _available(self, role: str, backend: str, dtype: torch.dtype, device: torch.device) -> bool:
         # role in {'quant', 'matmul'}; can this backend run this role on (dtype, device) given availability + constraints?

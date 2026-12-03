@@ -115,7 +115,10 @@ def dampen_gram(
 
     if not inplace:
         gram = gram.clone()  # (..., n, n)
-    gram.diagonal(offset=0, dim1=-2, dim2=-1).add_(ratio * gram.diagonal(offset=0, dim1=-2, dim2=-1).mean(dim=-1, keepdim=True))  # (..., n) <= (..., 1)
+    diagonal: torch.Tensor = gram.diagonal(offset=0, dim1=-2, dim2=-1)  # (..., n), view
+    damping: torch.Tensor = ratio * diagonal.mean(dim=-1, keepdim=True)  # (..., 1)
+    # a zero-mean diagonal (zero calibration hits / all-zero weights) would leave the gram all zero -> singular -> the later cholesky_ex raises; floor the damping instead
+    diagonal.add_(torch.where(damping > 0., damping, torch.full_like(damping, 1e-6)))  # (..., n) <= (..., 1)
     return gram  # (..., n, n)
 
 

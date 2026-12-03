@@ -27,19 +27,19 @@ def gptq_inner(
         **_,
 ) -> dict:
     d: int = x.size(-1)
-    l: torch.Tensor = torch.linalg.cholesky_ex(
+    cholesky: torch.Tensor = torch.linalg.cholesky_ex(
         invert_gram(gram=hessian_sub_space, inplace=False),  # (..., d, d)
         upper=False,
         check_errors=True,
-    ).L  # (..., d, d), l @ l.t() = hessian.inverse()
-    l /= l.diagonal(offset=0, dim1=-2, dim2=-1)[..., None, :].clone()  # (..., d, d)
+    ).L  # (..., d, d), cholesky @ cholesky.t() = hessian.inverse()
+    cholesky /= cholesky.diagonal(offset=0, dim1=-2, dim2=-1)[..., None, :].clone()  # (..., d, d)
     result: dict = quant_fn(x, existing_scale=None)  # group scales are computed once from the initial block and frozen during error propagation (standard GPTQ group behavior)
     x = x.clone()  # (..., d_out, d)
     for i1 in range(d):
         i2: int = i1 + 1
         result: dict = quant_fn(x, existing_scale=result['scale_quant'])
         error: torch.Tensor = (x if force_rtn_inner else result['fake_quant'])[..., :, i1:i2] - x[..., :, i1:i2]  # (..., d_out, 1)
-        x[..., :, i1:] += error * l[..., i1:, i1:i2].transpose(-2, -1)  # (..., d_out, d - i1)
+        x[..., :, i1:] += error * cholesky[..., i1:, i1:i2].transpose(-2, -1)  # (..., d_out, d - i1)
     result['coefficient'] = result['fake_quant']  # (..., d_out, d)
     return result
 
@@ -53,19 +53,19 @@ def babai_inner(
         **_,
 ) -> dict:
     d: int = x.size(-1)
-    l: torch.Tensor = torch.linalg.cholesky_ex(
+    cholesky: torch.Tensor = torch.linalg.cholesky_ex(
         hessian_sub_space,  # (..., d, d)
         upper=False,
         check_errors=True,
-    ).L  # (..., d, d), l @ l.t() = hessian
+    ).L  # (..., d, d), cholesky @ cholesky.t() = hessian
     result: dict = quant_fn(x, existing_scale=None)  # group scales are computed once from the initial block and frozen during error propagation
-    y: torch.Tensor = x @ l  # (..., d_out, d)
+    y: torch.Tensor = x @ cholesky  # (..., d_out, d)
     x = torch.full_like(x, torch.nan)  # (..., d_out, d)
     for i1 in range(d - 1, -1, -1):
         i2: int = i1 + 1
-        x[..., :, i1:i2] = y[..., :, i1:i2] / l[..., i1:i2, i1:i2]  # (..., d_out, 1)
+        x[..., :, i1:i2] = y[..., :, i1:i2] / cholesky[..., i1:i2, i1:i2]  # (..., d_out, 1)
         result: dict = quant_fn(x, existing_scale=result['scale_quant'])
-        y[..., :, :i1] -=(x if force_rtn_inner else result['fake_quant'])[..., :, i1:i2] * l[..., i1:i2, :i1]  # (..., d_out, i1)
+        y[..., :, :i1] -=(x if force_rtn_inner else result['fake_quant'])[..., :, i1:i2] * cholesky[..., i1:i2, :i1]  # (..., d_out, i1)
     result['coefficient'] = result['fake_quant']  # (..., d_out, d)
     return result
 
@@ -77,9 +77,10 @@ def transform_inner(
         hessian_full_space: torch.Tensor,  # (..., d, d)
         inner_fn=lambda x, **_: {'coefficient': x},
         get_transform_fn=lambda gram_activation, **_: torch.eye(gram_activation.size(-1), dtype=gram_activation.dtype, device=gram_activation.device).expand(*gram_activation.shape[:-2], -1, -1).contiguous(),
-        use_full_space_hessian: bool = True,
-        dampen_ratio: float = 0.,
-        **_,
+    use_full_space_hessian: bool = True,
+    dampen_ratio: float = 0.,
+    block_idx: int | None = None,  # forwarded to get_transform_fn: which tile of a precomputed transform this block uses
+    **_,
 ) -> dict:
     d_out: int = x.size(-2)
     # both grams are computed eagerly to keep the get_transform_fn interface uniform, although only the WUSH transform consumes their values;
@@ -87,6 +88,7 @@ def transform_inner(
     transform: torch.Tensor = get_transform_fn(
         gram_weight=dampen_gram(gram=get_gram(x, dtype=None) / d_out, ratio=dampen_ratio, inplace=True),  # (..., d, d)
         gram_activation=dampen_gram(gram=hessian_full_space, ratio=dampen_ratio, inplace=False) if use_full_space_hessian else hessian_sub_space,  # (..., d, d)
+        block_idx=block_idx,
     )[..., None, :, :]  # (..., 1, d, d)
     x_transformed: torch.Tensor = apply_block_transform(
         x=x,  # (..., d_out, d)
@@ -165,6 +167,21 @@ def get_transform(
     return transform  # (..., d, d)
 
 
+def get_fixed_transform(
+        *,
+        transform: torch.Tensor,  # (d_in // d, d, d), or (1, d, d) broadcasting over the blocks
+        gram_activation: torch.Tensor,  # (..., d, d), unused: only its block dimension selects the tile
+        block_idx: int | None = None,  # the current block of the sequential outer functions; None for the parallel one (every block at once)
+        **_,
+) -> torch.Tensor:
+    # the precomputed transform in place of get_transform: nothing is computed from the grams.
+    # transform_inner treats the leading dimension as the block batch and appends the single-tile axis: the
+    # parallel outer functions take the whole stack, the sequential ones one 2D tile per call (like get_transform)
+    if block_idx is None:
+        return transform  # (d_in // d, d, d) or (1, d, d), broadcasting over x's leading block dimension
+    return transform[block_idx]  # (d, d)
+
+
 def rtn_outer(
         *,
         x: torch.Tensor,  # (..., d_out, d_in)
@@ -185,6 +202,7 @@ def rtn_outer(
             x=x_block,  # (..., d_out, d)
             hessian_sub_space=hessian_dampened[..., i1:i2, i1:i2],  # (..., d, d)
             hessian_full_space=hessian[..., i1:i2, i1:i2],  # (..., d, d)
+            block_idx=i1 // block_size,  # which block of a fixed precomputed transform to use
         )
         results.append(result)
     return collate_fn(*results)
@@ -223,11 +241,11 @@ def gptq_outer(
 ) -> dict:
     d_in: int = x.size(-1)
     hessian_dampened: torch.Tensor = dampen_gram(gram=hessian, ratio=dampen_ratio, inplace=False)  # (..., d_in, d_in)
-    l: torch.Tensor = torch.linalg.cholesky_ex(
+    cholesky: torch.Tensor = torch.linalg.cholesky_ex(
         invert_gram(gram=hessian_dampened, inplace=False),  # (..., d_in, d_in)
         upper=False,
         check_errors=True,
-    ).L  # (..., d_in, d_in), l @ l.t() = hessian_dampened.inverse()
+    ).L  # (..., d_in, d_in), cholesky @ cholesky.t() = hessian_dampened.inverse()
     results: list[dict] = []
     x = x.clone()  # (..., d_out, d_in)
     for i1 in range(0, d_in, block_size):
@@ -235,13 +253,15 @@ def gptq_outer(
         x_block: torch.Tensor = x[..., :, i1:i2]  # (..., d_out, d)
         result: dict = inner_fn(
             x=x_block,  # (..., d_out, d)
-            hessian_sub_space=hessian_dampened[..., i1:i2, i1:i2] if force_rtn_outer else l[..., i1:i2, i1:i2].cholesky_inverse(upper=False),  # (..., d, d), (l_ii @ l_ii.t()).inverse() = effective blockwise Hessian after eliminating the preceding blocks
+            hessian_sub_space=hessian_dampened[..., i1:i2, i1:i2] if force_rtn_outer else cholesky[..., i1:i2, i1:i2].cholesky_inverse(upper=False),
+            # (..., d, d), (l_ii @ l_ii.t()).inverse() = effective blockwise Hessian after eliminating the preceding blocks
             hessian_full_space=hessian[..., i1:i2, i1:i2],  # (..., d, d)
+            block_idx=i1 // block_size,  # which block of a fixed precomputed transform to use
         )
         error: torch.Tensor = (x_block if force_rtn_outer else result['coefficient']) - x_block  # (..., d_out, d)
         ll: torch.Tensor = torch.linalg.solve_triangular(
-            l[..., i1:i2, i1:i2],  # (..., d, d)
-            l[..., i1:, i1:i2],  # (..., d_in - i1, d)
+            cholesky[..., i1:i2, i1:i2],  # (..., d, d)
+            cholesky[..., i1:, i1:i2],  # (..., d_in - i1, d)
             upper=False,
             left=False,
             unitriangular=False,
@@ -264,17 +284,17 @@ def babai_outer(
 ) -> dict:
     d_in: int = x.size(-1)
     hessian_dampened: torch.Tensor = dampen_gram(gram=hessian, ratio=dampen_ratio, inplace=False)  # (..., d_in, d_in)
-    l: torch.Tensor = torch.linalg.cholesky_ex(
+    cholesky: torch.Tensor = torch.linalg.cholesky_ex(
         hessian_dampened,  # (..., d_in, d_in)
         upper=False,
         check_errors=True,
-    ).L  # (..., d_in, d_in), l @ l.t() = hessian_dampened
+    ).L  # (..., d_in, d_in), cholesky @ cholesky.t() = hessian_dampened
     results: list[dict] = []
-    y: torch.Tensor = x @ l  # (..., d_out, d_in)
+    y: torch.Tensor = x @ cholesky  # (..., d_out, d_in)
     for i1 in range((d_in - 1) // block_size * block_size, -1, -block_size):
         i2: int = i1 + block_size
         x_block: torch.Tensor = torch.linalg.solve_triangular(
-            l[..., i1:i2, i1:i2],  # (..., d, d)
+            cholesky[..., i1:i2, i1:i2],  # (..., d, d)
             y[..., :, i1:i2],  # (..., d_out, d)
             upper=False,
             left=False,
@@ -282,10 +302,12 @@ def babai_outer(
         )  # (..., d_out, d)
         result: dict = inner_fn(
             x=x_block,  # (..., d_out, d)
-            hessian_sub_space=hessian_dampened[..., i1:i2, i1:i2] if force_rtn_outer else get_gram(l[..., i1:i2, i1:i2].transpose(-2, -1), dtype=None),  # (..., d, d), l_ii @ l_ii.t() = effective blockwise Hessian
+            hessian_sub_space=hessian_dampened[..., i1:i2, i1:i2] if force_rtn_outer else get_gram(cholesky[..., i1:i2, i1:i2].transpose(-2, -1), dtype=None),
+            # (..., d, d), l_ii @ l_ii.t() = effective blockwise Hessian
             hessian_full_space=hessian[..., i1:i2, i1:i2],  # (..., d, d)
+            block_idx=i1 // block_size,  # which block of a fixed precomputed transform to use
         )
-        y[..., :, :i1] -= (x_block if force_rtn_outer else result['coefficient']) @ l[..., i1:i2, :i1]  # (..., d_out, i1)
+        y[..., :, :i1] -= (x_block if force_rtn_outer else result['coefficient']) @ cholesky[..., i1:i2, :i1]  # (..., d_out, i1)
         results.append(result)
     return collate_fn(*results[::-1])
 
@@ -295,8 +317,11 @@ def collate_xxfp4(
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
 ) -> dict:
-    e2m1: torch.Tensor = torch.cat([result['e2m1'] for result in results], dim=-1)  # (..., d_out, d_in // 2)
-    scale_quant: torch.Tensor = torch.cat([result['scale_quant'] for result in results], dim=-1)  # (..., d_out, d_in // d)
+    # (..., d_out, d_in // 2), round-trip via uint8 like collate_parallel_xxfp4: cat is not implemented for fp4 on every backend (cpu)
+    e2m1: torch.Tensor = torch.cat([result['e2m1'].view(dtype=torch.uint8) for result in results], dim=-1).view(dtype=torch.float4_e2m1fn_x2)
+    # (..., d_out, d_in // d), round-trip via uint8 like e2m1 (fp8 cat is not implemented on every backend)
+    scale_quant: torch.Tensor = torch.cat([result['scale_quant'].view(dtype=torch.uint8) for result in results], dim=-1).view(dtype=results[0]['scale_quant'].dtype)
+    # (..., d_out, d_in // d), round-trip via uint8 like e2m1 (fp8 cat is not implemented on every backend)
     global_scale: float = results[0]['global_scale']
     fake_quant: torch.Tensor = torch.cat([result['fake_quant'] for result in results], dim=-1)  # (..., d_out, d_in)
     transform: torch.Tensor = torch.cat([result['transform'] for result in results], dim=-3)  # (..., d_in // d, d, d)
@@ -334,6 +359,19 @@ def collate_parallel_xxfp4(
     return collated_results
 
 
+def _expand_shared_transform(
+        transform: torch.Tensor,
+        block_size: int,
+        d_in: int,
+) -> torch.Tensor:
+    # (d, d) or (1, d, d) -> (d_in // d, d, d), one tile repeated; a (d_in // d, d, d) stack is checked and returned as-is
+    if transform.dim() == 2:
+        return transform.unsqueeze(0).expand(d_in // block_size, -1, -1)  # (d_in // d, d, d), view
+    assert transform.dim() == 3 and transform.shape[1:] == (block_size, block_size) and transform.size(0) in (1, d_in // block_size), \
+        f'precomputed_transform {tuple(transform.shape)} does not match {(d_in // block_size, block_size, block_size)} or {(1, block_size, block_size)}'
+    return transform if transform.size(0) == d_in // block_size else transform.expand(d_in // block_size, -1, -1)  # (d_in // d, d, d)
+
+
 def quantize_layer(
         x: torch.Tensor,
         hessian: torch.Tensor,
@@ -343,7 +381,12 @@ def quantize_layer(
         quantize_side_name: str = 'WA',
         dampen_ratio: float = 1e-2,
         round_dtype: torch.dtype | None = None,
+        precomputed_transform: torch.Tensor | None = None,
 ):
+    """
+    precomputed_transform: a fixed block transform -- (d_in // block_size, block_size, block_size) or one shared (block_size, block_size) tile -- used instead of computing one
+    from this layer's weight / Hessian. Same W @ T.inverse(), T H T.t() and error feedback as the computed one; result['transform'] is the fixed transform.
+    """
     dtype, high_dtype = x.dtype, hessian.dtype  # the hessian dtype sets the compute precision (pass fp32/fp64)
     round_dtype = dtype if round_dtype is None else round_dtype
 
@@ -404,6 +447,9 @@ def quantize_layer(
                 get_transform,
                 transform_type=transform_type,
                 round_dtype=round_dtype,
+            ) if precomputed_transform is None else functools.partial(
+                get_fixed_transform,
+                transform=_expand_shared_transform(precomputed_transform, block_size, x.size(-1)).to(dtype=high_dtype, device=x.device),
             ),
             use_full_space_hessian=use_full_space_hessian,
             dampen_ratio=dampen_ratio,
@@ -467,7 +513,9 @@ def _unit_test(
         high_dtype=None,
         round_dtype=None,
     )
-    infinite_int_grid_quant_fn = lambda x, existing_scale=None, **_: {'fake_quant': (x / 1e-1).round() * 1e-1, 'scale_quant': None}
+
+    def infinite_int_grid_quant_fn(x, existing_scale=None, **_):
+        return {'fake_quant': (x / 1e-1).round() * 1e-1, 'scale_quant': None}
 
     error_qw_rtn, error_qw_a_rtn, error_qw_qa_rtn = get_error(
         w_fake_quant=rtn_inner(

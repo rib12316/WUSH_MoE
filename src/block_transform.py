@@ -1,13 +1,92 @@
+"""Block-diagonal transforms (WUSH / Hadamard / random orthogonal) and their application to activations and Grams."""
+
 import torch
 
-try:
-    # Force the scipy fallback for now. Remove this `raise` to switch to the `fast_hadamard_transform` package.
-    raise ImportError
-    from fast_hadamard_transform import hadamard_transform
-    get_normalized_hadamard_transform = lambda size, dtype=torch.float64, device=torch.device('cuda'): hadamard_transform(torch.eye(size, dtype=dtype, device=device), scale=size ** -.5)
-except ImportError:
-    import scipy
-    get_normalized_hadamard_transform = lambda size, dtype=torch.float64, device=torch.device('cpu'): torch.as_tensor(scipy.linalg.hadamard(size), dtype=dtype, device=device) * size ** -.5
+from compute_gram import dampen_gram, get_diag_block
+
+
+def get_normalized_hadamard_transform(
+        size: int,
+        dtype: torch.dtype = torch.float64,
+        device: torch.device | None = None,
+    ) -> torch.Tensor:
+    """Return the normalized (orthogonal) Hadamard transform of a power-of-two size: H / size ** .5.
+
+    Sylvester construction H_1 = [[1]], H_2n = [[H_n, H_n], [H_n, -H_n]]; entries are exactly +-1, so the result
+    is bitwise equal to scipy.linalg.hadamard for 2 ** k sizes. Pure PyTorch (no scipy / CUDA build needed).
+
+    Inputs:
+      size: int, 2 ** k
+      dtype: torch.dtype
+      device: torch.device (None => cpu)
+
+    Returns:
+      transform: (size, size)
+
+    """
+    device = torch.device('cpu') if device is None else device
+    if size <= 0 or size & (size - 1):
+        raise ValueError(f'The Hadamard transform requires a power-of-two size, got {size}.')
+    hadamard: torch.Tensor = torch.ones(1, 1, dtype=torch.float64, device=device)  # (1, 1)
+    while hadamard.size(0) < size:
+        hadamard = torch.cat([torch.cat([hadamard, hadamard], dim=-1), torch.cat([hadamard, -hadamard], dim=-1)], dim=-2)  # (n, n)
+    return hadamard.to(dtype=dtype) * size ** -.5  # (size, size)
+
+
+def compute_block_weight_gram(
+        weight: torch.Tensor,
+        block_size: int,
+        dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Return the blockwise (unnormalized) weight Gram W_b.t() @ W_b, per input block.
+
+    Experts can be accumulated one at a time on this (sum the results) without concatenating their weight matrices.
+
+    Inputs:
+      weight: (d_out, d_in)
+      block_size: int, d
+      dtype: torch.dtype
+
+    Returns:
+      gram_weight: (d_in // d, d, d)
+
+    """
+    weight = weight.unflatten(dim=-1, sizes=(-1, block_size)).to(dtype=dtype)  # (d_out, d_in // d, d)
+    return torch.einsum('ogi,ogj->gij', weight, weight)  # (d_in // d, d, d)
+
+
+def compute_shared_wush_transform(
+        gram_weight: torch.Tensor,
+        hessian: torch.Tensor,
+        block_size: int,
+        transform_type: str = 'WUSH',
+        dampen_ratio: float = 1e-2,
+        round_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Compute one transform shared by every consumer of the same input (fused projections, all the experts of a MoE layer), computed once from the averaged weight Gram and the layer Hessian.
+
+    Inputs:
+      gram_weight: (d_in // d, d, d), averaged over the rows of all the weights that share the transform
+      hessian: (d_in, d_in) full Gram (its diagonal blocks are used) or (d_in // d, d, d)
+      block_size: int, d
+      transform_type: str, 'WUSH' / 'H' / 'I' / 'R'
+      dampen_ratio: float
+      round_dtype: torch.dtype | None
+
+    Returns:
+      transform: (d_in // d, d, d), to be passed to quantize_layer as precomputed_transform
+
+    """
+    from quantize_layer import (
+        get_transform,  # here, not at the top: quantize_layer imports this module
+    )
+
+    if hessian.dim() == 2:
+        hessian = get_diag_block(matrix=hessian, size=block_size)  # (d_in // d, d, d)
+    # the same two dampened grams transform_inner feeds get_transform in the per-layer path
+    gram_weight = dampen_gram(gram=gram_weight, ratio=dampen_ratio, inplace=False)  # (d_in // d, d, d)
+    gram_activation = dampen_gram(gram=hessian, ratio=dampen_ratio, inplace=False)  # (d_in // d, d, d)
+    return get_transform(gram_weight=gram_weight, gram_activation=gram_activation, transform_type=transform_type, round_dtype=round_dtype)  # (d_in // d, d, d)
 
 
 def apply_block_transform(
@@ -17,8 +96,7 @@ def apply_block_transform(
         high_dtype: torch.dtype | None = None,
         round_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """
-    x_transformed = x @ transform.t() or x_transformed = x @ transform.inverse()
+    """Return x_transformed = x @ transform.t() or x_transformed = x @ transform.inverse().
 
     Inputs:
       x: (..., m, d_in)
@@ -29,8 +107,8 @@ def apply_block_transform(
 
     Returns:
       x_transformed: (..., m, d_in)
-    """
 
+    """
     if transform is None:
         return x  # (..., m, d_in)
 
@@ -66,8 +144,7 @@ def apply_block_transform_gram(
         transform: torch.Tensor | None,
         is_inverse_transpose: bool = False,
 ) -> torch.Tensor:
-    """
-    gram_transformed = transform @ gram @ transform.t() or gram_transformed = transform.t().inverse() @ gram @ transform.inverse()
+    """Return gram_transformed = transform @ gram @ transform.t() or gram_transformed = transform.t().inverse() @ gram @ transform.inverse().
 
     Inputs:
       gram: (..., d_in, d_in)
@@ -76,8 +153,8 @@ def apply_block_transform_gram(
 
     Returns:
       gram_transformed: (..., d_in, d_in)
-    """
 
+    """
     dtype: torch.dtype = gram.dtype
     return apply_block_transform(
         x=apply_block_transform(
@@ -99,8 +176,7 @@ def get_inversed_transposed_transform(
         high_dtype: torch.dtype | None = None,
         round_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """
-    transform_t_inv = transform.t().inverse()
+    """Return transform_t_inv = transform.t().inverse().
 
     Inputs:
       transform: (..., d, d)
@@ -109,8 +185,8 @@ def get_inversed_transposed_transform(
 
     Returns:
       transform_t_inv: (..., d, d)
-    """
 
+    """
     dtype: torch.dtype = transform.dtype
     high_dtype = dtype if high_dtype is None else high_dtype
     round_dtype = dtype if round_dtype is None else round_dtype
@@ -130,8 +206,7 @@ def get_random_orthogonal_transform(
         high_dtype: torch.dtype | None = None,
         round_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """
-    Compute the random orthogonal transform
+    """Compute the random orthogonal transform.
 
     Inputs:
       batch_dims:
@@ -144,8 +219,8 @@ def get_random_orthogonal_transform(
 
     Returns:
       transform: (..., d, d)
-    """
 
+    """
     high_dtype = dtype if high_dtype is None else high_dtype
     round_dtype = dtype if round_dtype is None else round_dtype
     q, r = torch.linalg.qr(torch.randn(*batch_dims, size, size, dtype=high_dtype, device=device), mode='reduced')  # (..., d, d)
@@ -173,8 +248,7 @@ def get_wush_transform(
         high_dtype: torch.dtype | None = None,
         round_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """
-    Compute the WUSH transform
+    """Compute the WUSH transform.
 
     Inputs:
       gram_weight: (..., d, d)
@@ -186,8 +260,8 @@ def get_wush_transform(
 
     Returns:
       transform: (..., d, d)
-    """
 
+    """
     device = gram_weight.device
     dtype: torch.dtype = gram_weight.dtype
     high_dtype = dtype if high_dtype is None else high_dtype
@@ -236,17 +310,17 @@ def get_wush_transform(
 
 
 def _unit_test(
-        device: torch.device = torch.device('cuda'),
-) -> None:
-    """
-    Unit test
+        device: torch.device | None = None,
+    ) -> None:
+    """Run the unit test.
 
     Inputs:
-      device: torch.device
-    """
+      device: torch.device (None => cuda)
 
+    """
     from compute_gram import get_diag_block_gram, get_gram
 
+    device = torch.device('cuda') if device is None else device
     torch.manual_seed(seed=0)
     dtype, high_dtype = torch.float32, torch.float64
     atol, rtol = 1e-4, 1e-3
@@ -296,11 +370,15 @@ def _unit_test(
         transform_xvsh: torch.Tensor = get_inversed_transposed_transform(transform=transform_wush, high_dtype=high_dtype, round_dtype=high_dtype)  # (..., d_in // d, d, d)
 
         weight_transformed: torch.Tensor = apply_block_transform(x=weight, transform=transform_wush, is_inverse_transpose=True, high_dtype=high_dtype, round_dtype=high_dtype)  # (..., d_out, d_in)
-        weight_transformed_: torch.Tensor = apply_block_transform(x=weight, transform=transform_xvsh, is_inverse_transpose=False, high_dtype=high_dtype, round_dtype=high_dtype)  # (..., d_out, d_in)
+        weight_transformed_: torch.Tensor = apply_block_transform(x=weight, transform=transform_xvsh, is_inverse_transpose=False, high_dtype=high_dtype, round_dtype=high_dtype)
         assert weight_transformed_.allclose(weight_transformed, atol=atol, rtol=rtol)  # test of the inverse transpose function
-        activation_transformed: torch.Tensor = apply_block_transform(x=activation, transform=transform_wush, is_inverse_transpose=False, high_dtype=high_dtype, round_dtype=high_dtype)  # (..., d_batch, d_in)
-        assert apply_block_transform_gram(gram=get_gram(x=weight, dtype=high_dtype), transform=transform_wush, is_inverse_transpose=True).allclose(get_gram(x=weight_transformed, dtype=high_dtype), atol=atol, rtol=rtol)  # test of the gram transform function
-        assert apply_block_transform_gram(gram=get_gram(x=activation, dtype=high_dtype), transform=transform_wush, is_inverse_transpose=False).allclose(get_gram(x=activation_transformed, dtype=high_dtype), atol=atol, rtol=rtol)  # test of the gram transform function
+        activation_transformed: torch.Tensor = apply_block_transform(x=activation, transform=transform_wush, is_inverse_transpose=False, high_dtype=high_dtype, round_dtype=high_dtype)
+        # (..., d_batch, d_in)
+        # test of the gram transform
+        gram_weight, gram_activation = get_gram(x=weight, dtype=high_dtype), get_gram(x=activation, dtype=high_dtype)
+        gram_weight_, gram_activation_ = get_gram(x=weight_transformed, dtype=high_dtype), get_gram(x=activation_transformed, dtype=high_dtype)
+        assert apply_block_transform_gram(gram=gram_weight, transform=transform_wush, is_inverse_transpose=True).allclose(gram_weight_, atol=atol, rtol=rtol)
+        assert apply_block_transform_gram(gram=gram_activation, transform=transform_wush, is_inverse_transpose=False).allclose(gram_activation_, atol=atol, rtol=rtol)
 
         gram_weight_transformed: torch.Tensor = get_diag_block_gram(x=weight_transformed, size=d, dtype=high_dtype) / d_out  # (..., d_in // d, d, d)
         gram_activation_transformed: torch.Tensor = get_diag_block_gram(x=activation_transformed, size=d, dtype=high_dtype) / d_batch  # (..., d_in // d, d, d)
@@ -312,7 +390,8 @@ def _unit_test(
         variance_weight_transformed: torch.Tensor = get_variance(weight_transformed)  # (..., d_in // d, d)
         variance_activation_transformed: torch.Tensor = get_variance(activation_transformed)  # (..., d_in // d, d)
         assert variance_weight_transformed.allclose(variance_weight_transformed.mean(dim=-1, keepdim=True), atol=atol, rtol=rtol)  # test if weight marginal variances are the same after transform
-        assert variance_activation_transformed.allclose(variance_activation_transformed.mean(dim=-1, keepdim=True), atol=atol, rtol=rtol)  # test if activation marginal variances are the same after transform
+        # test if activation marginal variances are the same after transform
+        assert variance_activation_transformed.allclose(variance_activation_transformed.mean(dim=-1, keepdim=True), atol=atol, rtol=rtol)
         match preserve_norm:  # test if norms are preserved in the specified way before and after transform
             case 'balanced':
                 assert variance_weight_transformed.mean(dim=-1).allclose(variance_activation_transformed.mean(dim=-1), atol=atol, rtol=rtol)
